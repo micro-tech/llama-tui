@@ -1,13 +1,18 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// Counters scraped from llama-server /metrics (Prometheus text).
+/// Counters and direct rate gauges scraped from llama-server /metrics
+/// (Prometheus text).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Counters {
     pub prompt_tokens: f64,
     pub predicted_tokens: f64,
     pub prompt_seconds: f64,
     pub predicted_seconds: f64,
+    /// Direct prompt tok/s gauge, when the server exposes it.
+    pub prompt_tok_s_gauge: f64,
+    /// Direct generation tok/s gauge, when the server exposes it.
+    pub predicted_tok_s_gauge: f64,
     pub requests_processing: f64,
     pub kv_cache_usage: f64,
 }
@@ -34,6 +39,8 @@ pub fn parse_metrics(text: &str) -> Counters {
         predicted_tokens: get(&["llamacpp:tokens_predicted_total", "llama_tokens_predicted_total"]),
         prompt_seconds: get(&["llamacpp:prompt_seconds_total", "llama_prompt_seconds_total"]),
         predicted_seconds: get(&["llamacpp:tokens_predicted_seconds_total", "llama_tokens_predicted_seconds_total"]),
+        prompt_tok_s_gauge: get(&["llamacpp:prompt_tokens_seconds", "llama_prompt_tokens_seconds"]),
+        predicted_tok_s_gauge: get(&["llamacpp:predicted_tokens_seconds", "llama_predicted_tokens_seconds"]),
         requests_processing: get(&["llamacpp:requests_processing", "llama_requests_processing"]),
         kv_cache_usage: get(&["llamacpp:kv_cache_usage_ratio", "llama_kv_cache_usage_ratio"]),
     }
@@ -58,6 +65,10 @@ impl RateTracker {
 
     pub fn update(&mut self, now_counters: Counters) -> Rates {
         let now = Instant::now();
+        // Direct gauges are usable on the first scrape; counter rates need
+        // a previous scrape. Live counter deltas can also stay at zero
+        // while generation is running, so gauges win whenever present.
+        self.last = gauge_rates(&now_counters);
         if let Some((prev, prev_at)) = &self.prev {
             let dt = now.duration_since(*prev_at).as_secs_f64();
             self.last = rates_between(prev, &now_counters, dt);
@@ -67,10 +78,28 @@ impl RateTracker {
     }
 }
 
-/// tok/s from counter deltas; falls back to tokens/seconds deltas when the
-/// wall-clock window has no token movement (idle between requests).
+fn gauge_rates(now: &Counters) -> Rates {
+    Rates {
+        prompt_tok_s: if now.prompt_tok_s_gauge > 0.0 {
+            now.prompt_tok_s_gauge
+        } else {
+            0.0
+        },
+        gen_tok_s: if now.predicted_tok_s_gauge > 0.0 {
+            now.predicted_tok_s_gauge
+        } else {
+            0.0
+        },
+    }
+}
+
+/// tok/s from direct gauges when present, otherwise counter deltas.
+/// Counter rate uses tokens/seconds deltas, then wall-clock dt.
 pub fn rates_between(prev: &Counters, now: &Counters, dt_secs: f64) -> Rates {
-    let rate = |tok_delta: f64, sec_delta: f64| -> f64 {
+    let rate = |gauge: f64, tok_delta: f64, sec_delta: f64| -> f64 {
+        if gauge > 0.0 {
+            return gauge;
+        }
         if tok_delta <= 0.0 {
             return 0.0;
         }
@@ -83,8 +112,16 @@ pub fn rates_between(prev: &Counters, now: &Counters, dt_secs: f64) -> Rates {
         }
     };
     Rates {
-        prompt_tok_s: rate(now.prompt_tokens - prev.prompt_tokens, now.prompt_seconds - prev.prompt_seconds),
-        gen_tok_s: rate(now.predicted_tokens - prev.predicted_tokens, now.predicted_seconds - prev.predicted_seconds),
+        prompt_tok_s: rate(
+            now.prompt_tok_s_gauge,
+            now.prompt_tokens - prev.prompt_tokens,
+            now.prompt_seconds - prev.prompt_seconds,
+        ),
+        gen_tok_s: rate(
+            now.predicted_tok_s_gauge,
+            now.predicted_tokens - prev.predicted_tokens,
+            now.predicted_seconds - prev.predicted_seconds,
+        ),
     }
 }
 
@@ -120,6 +157,72 @@ mod tests {
         assert_eq!(c.prompt_tokens, 1000.0);
         assert_eq!(c.predicted_tokens, 500.0);
         assert_eq!(c.requests_processing, 1.0);
+    }
+
+    #[test]
+    fn parses_direct_rate_gauges_from_realistic_metrics() {
+        let text = concat!(
+            "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.\n",
+            "# TYPE llamacpp:prompt_tokens_total counter\n",
+            "llamacpp:prompt_tokens_total 12345\n",
+            "# HELP llamacpp:prompt_tokens_seconds Average prompt throughput in tokens/s.\n",
+            "# TYPE llamacpp:prompt_tokens_seconds gauge\n",
+            "llamacpp:prompt_tokens_seconds 42.25\n",
+            "# HELP llamacpp:tokens_predicted_total Number of generation tokens processed.\n",
+            "# TYPE llamacpp:tokens_predicted_total counter\n",
+            "llamacpp:tokens_predicted_total 678\n",
+            "# HELP llamacpp:predicted_tokens_seconds Average generation throughput in tokens/s.\n",
+            "# TYPE llamacpp:predicted_tokens_seconds gauge\n",
+            "llamacpp:predicted_tokens_seconds 3.53\n",
+            "llamacpp:requests_processing 1\n",
+            "llamacpp:kv_cache_usage_ratio 0.125\n",
+        );
+        let c = parse_metrics(text);
+        assert_eq!(c.prompt_tokens, 12345.0);
+        assert_eq!(c.predicted_tokens, 678.0);
+        assert_eq!(c.prompt_tok_s_gauge, 42.25);
+        assert_eq!(c.predicted_tok_s_gauge, 3.53);
+        assert_eq!(c.kv_cache_usage, 0.125);
+    }
+
+    #[test]
+    fn gauge_wins_when_counter_deltas_are_zero() {
+        let prev = Counters {
+            prompt_tokens: 1000.0,
+            predicted_tokens: 500.0,
+            ..Default::default()
+        };
+        let now = Counters {
+            prompt_tok_s_gauge: 42.25,
+            predicted_tok_s_gauge: 3.53,
+            ..prev.clone()
+        };
+        let r = rates_between(&prev, &now, 0.5);
+        assert_eq!(r.prompt_tok_s, 42.25);
+        assert_eq!(r.gen_tok_s, 3.53);
+
+        // Also usable immediately, before a second scrape exists.
+        let mut tracker = RateTracker::new();
+        let first = tracker.update(now);
+        assert_eq!(first.gen_tok_s, 3.53);
+    }
+
+    #[test]
+    fn zero_gauge_falls_back_to_counter_rate() {
+        let prev = Counters {
+            predicted_tokens: 100.0,
+            predicted_seconds: 2.0,
+            predicted_tok_s_gauge: 99.0,
+            ..Default::default()
+        };
+        let now = Counters {
+            predicted_tokens: 200.0,
+            predicted_seconds: 4.0,
+            predicted_tok_s_gauge: 0.0,
+            ..Default::default()
+        };
+        let r = rates_between(&prev, &now, 5.0);
+        assert!((r.gen_tok_s - 50.0).abs() < 0.01);
     }
 
     #[test]
