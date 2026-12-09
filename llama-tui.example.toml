@@ -1,0 +1,20 @@
+# Copy to llama-tui.toml beside llama-tui.exe and edit.
+server_path = 'D:\llama\llama-server.exe'
+model = 'D:\llama\models\gemma-4-26B-A4B-it-UD-Q4_K_M.gguf'
+alias = 'gemma-4-26B-A4B-it-UD-Q4_K_M'
+host = '0.0.0.0'
+port = 8080
+ctx_size = 32768
+gpu_layers = 99
+# threads = 8
+api_key_file = 'D:\llama\api-key.txt'
+extra_args = []
+log_file = 'llama-server.log'
+metrics = true
+slots = true
+# default_profile = 'gemma'
+
+[profiles.gemma]
+model = 'D:\llama\models\gemma-4-26B-A4B-it-UD-Q4_K_M.gguf'
+alias = 'gemma-4-26B-A4B-it-UD-Q4_K_M'
+ctx_size = 32768

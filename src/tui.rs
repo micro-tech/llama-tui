@@ -1,0 +1,261 @@
+use crate::config::Config;
+use crate::metrics::{parse_metrics, parse_slots, RateTracker, Rates, SlotInfo};
+use crate::server::{http_get, new_log, push_log, spawn_server, LogLines, ServerProcess};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::ExecutableCommand;
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::{Color, Style};
+use ratatui::symbols;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph, Wrap};
+use ratatui::Terminal;
+use std::collections::VecDeque;
+use std::io::stdout;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+struct Poll {
+    healthy: bool,
+    rates: Rates,
+    slots: Vec<SlotInfo>,
+    requests_processing: f64,
+    kv_cache_usage: f64,
+}
+
+fn spawn_poller(host: String, port: u16, api_key: Option<String>) -> Receiver<Poll> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mut tracker = RateTracker::new();
+        loop {
+            let healthy = http_get(&host, port, "/health", api_key.as_deref()).is_some();
+            let mut poll = Poll {
+                healthy,
+                rates: Rates::default(),
+                slots: Vec::new(),
+                requests_processing: 0.0,
+                kv_cache_usage: 0.0,
+            };
+            if healthy {
+                if let Some(text) = http_get(&host, port, "/metrics", api_key.as_deref()) {
+                    let counters = parse_metrics(&text);
+                    poll.requests_processing = counters.requests_processing;
+                    poll.kv_cache_usage = counters.kv_cache_usage;
+                    poll.rates = tracker.update(counters);
+                }
+                if let Some(text) = http_get(&host, port, "/slots", api_key.as_deref()) {
+                    poll.slots = parse_slots(&text);
+                }
+            }
+            if tx.send(poll).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+    rx
+}
+
+pub fn run(cfg: Config) -> Result<(), String> {
+    let names = cfg.profile_names();
+    let mut profile_idx = cfg
+        .default_profile
+        .as_ref()
+        .and_then(|d| names.iter().position(|n| n == d))
+        .unwrap_or(0);
+    let mut eff = cfg.effective(Some(&names[profile_idx]))?;
+    let api_key = eff.validate_api_key().ok().flatten();
+    let log: LogLines = new_log();
+    let mut server: Option<ServerProcess> = None;
+    let mut status = "stopped — press s to start".to_string();
+    let mut poll_rx = spawn_poller(eff.host.clone(), eff.port, api_key);
+    let mut latest = Poll {
+        healthy: false,
+        rates: Rates::default(),
+        slots: Vec::new(),
+        requests_processing: 0.0,
+        kv_cache_usage: 0.0,
+    };
+    let mut gen_hist: VecDeque<(f64, f64)> = VecDeque::new();
+    let mut prompt_hist: VecDeque<(f64, f64)> = VecDeque::new();
+    let t0 = Instant::now();
+
+    enable_raw_mode().map_err(|e| e.to_string())?;
+    stdout().execute(EnterAlternateScreen).map_err(|e| e.to_string())?;
+    let mut terminal = Terminal::new(ratatui::backend::CrosstermBackend::new(stdout()))
+        .map_err(|e| e.to_string())?;
+
+    let result = (|| -> Result<(), String> {
+        loop {
+            while let Ok(poll) = poll_rx.try_recv() {
+                let t = t0.elapsed().as_secs_f64();
+                gen_hist.push_back((t, poll.rates.gen_tok_s));
+                prompt_hist.push_back((t, poll.rates.prompt_tok_s));
+                while gen_hist.len() > 240 { gen_hist.pop_front(); }
+                while prompt_hist.len() > 240 { prompt_hist.pop_front(); }
+                latest = poll;
+            }
+            let running = server.as_mut().map(|s| s.is_running()).unwrap_or(false);
+            if server.is_some() && !running {
+                server = None;
+                status = "server exited — see log".into();
+            }
+            let uptime = server
+                .as_ref()
+                .map(|s| format!("{}s", s.started_at.elapsed().as_secs()))
+                .unwrap_or_else(|| "-".into());
+
+            terminal
+                .draw(|frame| {
+                    let rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(5),
+                            Constraint::Length(12),
+                            Constraint::Length(5),
+                            Constraint::Min(5),
+                            Constraint::Length(1),
+                        ])
+                        .split(frame.area());
+
+                    let health = if latest.healthy { "healthy" } else if running { "starting" } else { "down" };
+                    let status_text = vec![
+                        Line::from(vec![
+                            Span::styled("model ", Style::default().fg(Color::Cyan)),
+                            Span::raw(format!("{}  ", eff.alias)),
+                            Span::styled("profile ", Style::default().fg(Color::Cyan)),
+                            Span::raw(format!("{}  ", eff.profile_name)),
+                            Span::styled("port ", Style::default().fg(Color::Cyan)),
+                            Span::raw(format!("{}  ", eff.port)),
+                            Span::styled("health ", Style::default().fg(Color::Cyan)),
+                            Span::raw(format!("{health}  ")),
+                            Span::styled("uptime ", Style::default().fg(Color::Cyan)),
+                            Span::raw(uptime.clone()),
+                        ]),
+                        Line::from(format!(
+                            "gen {:.1} tok/s   prompt {:.1} tok/s   processing {:.0}   kv cache {:.0}%",
+                            latest.rates.gen_tok_s,
+                            latest.rates.prompt_tok_s,
+                            latest.requests_processing,
+                            latest.kv_cache_usage * 100.0
+                        )),
+                        Line::from(status.clone()),
+                    ];
+                    frame.render_widget(
+                        Paragraph::new(status_text).block(Block::default().borders(Borders::ALL).title(" llama-tui ")),
+                        rows[0],
+                    );
+
+                    let gen_data: Vec<(f64, f64)> = gen_hist.iter().copied().collect();
+                    let prompt_data: Vec<(f64, f64)> = prompt_hist.iter().copied().collect();
+                    let max_y = gen_data.iter().chain(prompt_data.iter())
+                        .map(|p| p.1).fold(10.0f64, f64::max) * 1.2;
+                    let max_x = gen_data.last().map(|p| p.0).unwrap_or(60.0).max(60.0);
+                    let min_x = (max_x - 120.0).max(0.0);
+                    let chart = Chart::new(vec![
+                        Dataset::default()
+                            .name("gen tok/s")
+                            .marker(symbols::Marker::Braille)
+                            .graph_type(GraphType::Line)
+                            .style(Style::default().fg(Color::Green))
+                            .data(&gen_data),
+                        Dataset::default()
+                            .name("prompt tok/s")
+                            .marker(symbols::Marker::Braille)
+                            .graph_type(GraphType::Line)
+                            .style(Style::default().fg(Color::Yellow))
+                            .data(&prompt_data),
+                    ])
+                    .block(Block::default().borders(Borders::ALL).title(" tok/s "))
+                    .x_axis(Axis::default().bounds([min_x, max_x]))
+                    .y_axis(Axis::default().bounds([0.0, max_y])
+                        .labels([Span::raw("0"), Span::raw(format!("{max_y:.0}"))]));
+                    frame.render_widget(chart, rows[1]);
+
+                    let slots_text = if latest.slots.is_empty() {
+                        "no slot data (server down or /slots off)".to_string()
+                    } else {
+                        latest.slots.iter()
+                            .map(|s| format!("slot {} {} ctx {}", s.id,
+                                if s.processing { "BUSY" } else { "idle" }, s.n_ctx))
+                            .collect::<Vec<_>>().join("\n")
+                    };
+                    frame.render_widget(
+                        Paragraph::new(slots_text).block(Block::default().borders(Borders::ALL).title(" slots ")),
+                        rows[2],
+                    );
+
+                    let log_text = log.lock()
+                        .map(|lines| {
+                            let skip = lines.len().saturating_sub(20);
+                            lines.iter().skip(skip).cloned().collect::<Vec<_>>().join("\n")
+                        })
+                        .unwrap_or_default();
+                    frame.render_widget(
+                        Paragraph::new(log_text)
+                            .block(Block::default().borders(Borders::ALL).title(" log "))
+                            .wrap(Wrap { trim: false }),
+                        rows[3],
+                    );
+
+                    frame.render_widget(
+                        Paragraph::new("s start  x stop  r restart  p profile  q quit"),
+                        rows[4],
+                    );
+                })
+                .map_err(|e| e.to_string())?;
+
+            if event::poll(Duration::from_millis(100)).map_err(|e| e.to_string())? {
+                if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    match key.code {
+                        KeyCode::Char('q') => break,
+                        KeyCode::Char('s') => {
+                            if server.is_none() {
+                                match spawn_server(&eff, &log) {
+                                    Ok(s) => { server = Some(s); status = "started".into(); }
+                                    Err(e) => { status = e.clone(); push_log(&log, e); }
+                                }
+                            }
+                        }
+                        KeyCode::Char('x') => {
+                            if let Some(mut s) = server.take() {
+                                s.stop();
+                                status = "stopped".into();
+                            }
+                        }
+                        KeyCode::Char('r') => {
+                            if let Some(mut s) = server.take() { s.stop(); }
+                            match spawn_server(&eff, &log) {
+                                Ok(s) => { server = Some(s); status = "restarted".into(); }
+                                Err(e) => { status = e.clone(); push_log(&log, e); }
+                            }
+                        }
+                        KeyCode::Char('p') => {
+                            if server.is_some() {
+                                status = "stop server before switching profile".into();
+                            } else {
+                                profile_idx = (profile_idx + 1) % names.len();
+                                eff = cfg.effective(Some(&names[profile_idx]))?;
+                                let key = eff.validate_api_key().ok().flatten();
+                                poll_rx = spawn_poller(eff.host.clone(), eff.port, key);
+                                status = format!("profile {}", eff.profile_name);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if let Some(mut s) = server.take() {
+        s.stop();
+    }
+    disable_raw_mode().ok();
+    stdout().execute(LeaveAlternateScreen).ok();
+    result
+}
