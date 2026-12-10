@@ -59,3 +59,14 @@ llama-tui uninstall-task            # remove the task
 If you registered the task with an older build (which opened the TUI
 instead of starting the server), just run `llama-tui install-task`
 again — it overwrites the task action.
+
+## Desktop icon (Windows)
+
+The llama icon (`assets/llama-tui.ico`, PNG in `assets/llama-tui.png`) is
+embedded in `llama-tui.exe` at build time, so Explorer and shortcuts show
+it automatically.
+
+Desktop shortcut: right-click `D:\llama\llama-tui.exe` → Send to →
+Desktop (create shortcut). It opens the TUI; press `s` to start the
+server, or rely on the autostart task above. If an old shortcut shows a
+blank icon, delete and recreate it after rebuilding.
