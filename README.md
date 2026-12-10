@@ -35,9 +35,27 @@ Polling `/health`, `/metrics`, and `/slots` is best-effort: missing
 endpoints show as down/no-data instead of crashing. Set `metrics = false`
 or `slots = false` in config if your llama-server build lacks those flags.
 
-## Autostart
+## Autostart (Windows)
 
 `llama-tui install-task` registers a Windows Scheduled Task named
-`llama-tui` that launches the TUI at logon, so llama-server is one `s`
-press away — or point the task at `llama-tui start` by editing the task
-action if you want the server itself up with no window.
+`llama-tui` that runs `llama-tui start` at logon, so llama-server itself
+comes up after a reboot with no window and no `s` press. The config is
+read from `llama-tui.toml` beside the exe, same as a manual start.
+
+Note: this is logon, not boot — the server starts when you sign in to
+Windows, not before. Nothing runs while the machine sits at the login
+screen.
+
+Setup and check, from a terminal in the folder with `llama-tui.exe`:
+
+```
+llama-tui install-task              # register the task (rerun to update it)
+schtasks /Query /TN llama-tui       # verify the task exists
+schtasks /Run /TN llama-tui         # test it now without rebooting
+llama-tui status                    # should report healthy once loaded
+llama-tui uninstall-task            # remove the task
+```
+
+If you registered the task with an older build (which opened the TUI
+instead of starting the server), just run `llama-tui install-task`
+again — it overwrites the task action.

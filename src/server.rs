@@ -134,12 +134,15 @@ fn dechunk(body: &str) -> String {
     }
 }
 
-/// schtasks arguments for autostart at logon (Windows).
+/// schtasks arguments for autostart at logon (Windows). The task runs
+/// the headless `start` subcommand so llama-server comes up on its own
+/// after reboot/logon — no TUI window, no `s` press. Config is read
+/// from beside the exe (see `default_config_path`).
 pub fn install_task_args(exe_path: &str) -> Vec<String> {
     vec![
         "/Create".into(),
         "/TN".into(), "llama-tui".into(),
-        "/TR".into(), format!("\"{exe_path}\""),
+        "/TR".into(), format!("\"{exe_path}\" start"),
         "/SC".into(), "ONLOGON".into(),
         "/F".into(),
     ]
@@ -177,8 +180,18 @@ mod tests {
     fn task_args_shape() {
         let args = install_task_args(r"D:\llama\llama-tui.exe");
         assert!(args.iter().any(|a| a == "ONLOGON"));
-        assert!(args.iter().any(|a| a.contains("llama-tui.exe")));
+        // Task action must start the server headless, not open the TUI:
+        // quoted exe path plus the `start` subcommand.
+        let tr = args.windows(2).find(|w| w[0] == "/TR").map(|w| w[1].as_str());
+        assert_eq!(tr, Some(r#""D:\llama\llama-tui.exe" start"#));
         assert!(uninstall_task_args().iter().any(|a| a == "/Delete"));
+    }
+
+    #[test]
+    fn task_args_quote_path_with_spaces() {
+        let args = install_task_args(r"C:\Program Files\llama-tui\llama-tui.exe");
+        let tr = args.windows(2).find(|w| w[0] == "/TR").map(|w| w[1].as_str());
+        assert_eq!(tr, Some(r#""C:\Program Files\llama-tui\llama-tui.exe" start"#));
     }
 
     #[test]

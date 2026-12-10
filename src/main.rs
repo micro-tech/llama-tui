@@ -105,7 +105,7 @@ fn run() -> Result<(), String> {
                 .to_string_lossy()
                 .to_string();
             println!("{}", run_schtasks(&install_task_args(&exe))?);
-            println!("autostart task llama-tui registered (at logon)");
+            println!("autostart task llama-tui registered (runs start at logon)");
             Ok(())
         }
         "uninstall-task" => {
