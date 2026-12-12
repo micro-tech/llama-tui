@@ -223,4 +223,20 @@ mod tests {
         std::fs::write(&dir, "sk-real-looking-key-123\n").unwrap();
         assert!(cfg.effective(None).unwrap().validate_api_key().unwrap().is_some());
     }
+
+    #[test]
+    fn rereading_key_file_picks_up_rotation() {
+        // The TUI poller calls validate_api_key every cycle; a rotated
+        // key file must be seen without restarting the TUI.
+        let dir = std::env::temp_dir().join("llama-tui-test-key-rotate.txt");
+        std::fs::write(&dir, "first-key-123\n").unwrap();
+        let cfg = Config {
+            api_key_file: Some(dir.to_string_lossy().into()),
+            ..Config::default()
+        };
+        let eff = cfg.effective(None).unwrap();
+        assert_eq!(eff.validate_api_key().unwrap().as_deref(), Some("first-key-123"));
+        std::fs::write(&dir, "second-key-456\n").unwrap();
+        assert_eq!(eff.validate_api_key().unwrap().as_deref(), Some("second-key-456"));
+    }
 }
