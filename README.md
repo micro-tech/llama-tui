@@ -35,6 +35,33 @@ Polling `/health`, `/metrics`, and `/slots` is best-effort: missing
 endpoints show as down/no-data instead of crashing. Set `metrics = false`
 or `slots = false` in config if your llama-server build lacks those flags.
 
+## Build and install (Windows)
+
+From the repo folder, run:
+
+```
+build-install.bat
+```
+
+That builds the release exe and copies it to `D:\llama\llama-tui.exe`.
+It also copies `llama-tui.example.toml` to `D:\llama\llama-tui.toml`
+only when no config exists there — an existing config is never
+overwritten. If the copy fails because llama-tui is running and the
+exe is locked, close the TUI and rerun the script. Add `--pause` to
+keep the window open at the end:
+
+```
+build-install.bat --pause
+```
+
+After installing, set up autostart once from `D:\llama`:
+
+```
+cd /d D:\llama
+llama-tui.exe install-task
+llama-tui.exe status
+```
+
 ## Autostart (Windows)
 
 `llama-tui install-task` registers a Windows Scheduled Task named
