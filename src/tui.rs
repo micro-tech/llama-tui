@@ -1,4 +1,4 @@
-use crate::config::Config;
+use crate::config::{Config, Effective};
 use crate::metrics::{parse_metrics, parse_slots, RateTracker, Rates, SlotInfo};
 use crate::server::{http_get, new_log, push_log, spawn_server, LogLines, ServerProcess};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -23,12 +23,17 @@ struct Poll {
     kv_cache_usage: f64,
 }
 
-fn spawn_poller(host: String, port: u16, api_key: Option<String>) -> Receiver<Poll> {
+fn spawn_poller(eff: Effective) -> Receiver<Poll> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mut tracker = RateTracker::new();
         loop {
-            let healthy = http_get(&host, port, "/health", api_key.as_deref()).is_some();
+            // Re-read the key file every cycle: rotating the key and
+            // restarting the server must not leave the poller holding the
+            // old key (health stays green, /slots and /metrics 401).
+            let api_key = eff.validate_api_key().ok().flatten();
+            let healthy =
+                http_get(&eff.host, eff.port, "/health", api_key.as_deref()).is_some();
             let mut poll = Poll {
                 healthy,
                 rates: Rates::default(),
@@ -37,13 +42,13 @@ fn spawn_poller(host: String, port: u16, api_key: Option<String>) -> Receiver<Po
                 kv_cache_usage: 0.0,
             };
             if healthy {
-                if let Some(text) = http_get(&host, port, "/metrics", api_key.as_deref()) {
+                if let Some(text) = http_get(&eff.host, eff.port, "/metrics", api_key.as_deref()) {
                     let counters = parse_metrics(&text);
                     poll.requests_processing = counters.requests_processing;
                     poll.kv_cache_usage = counters.kv_cache_usage;
                     poll.rates = tracker.update(counters);
                 }
-                if let Some(text) = http_get(&host, port, "/slots", api_key.as_deref()) {
+                if let Some(text) = http_get(&eff.host, eff.port, "/slots", api_key.as_deref()) {
                     poll.slots = parse_slots(&text);
                 }
             }
@@ -64,11 +69,10 @@ pub fn run(cfg: Config) -> Result<(), String> {
         .and_then(|d| names.iter().position(|n| n == d))
         .unwrap_or(0);
     let mut eff = cfg.effective(Some(&names[profile_idx]))?;
-    let api_key = eff.validate_api_key().ok().flatten();
     let log: LogLines = new_log();
     let mut server: Option<ServerProcess> = None;
     let mut status = "stopped — press s to start".to_string();
-    let mut poll_rx = spawn_poller(eff.host.clone(), eff.port, api_key);
+    let mut poll_rx = spawn_poller(eff.clone());
     let mut latest = Poll {
         healthy: false,
         rates: Rates::default(),
@@ -239,8 +243,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
                             } else {
                                 profile_idx = (profile_idx + 1) % names.len();
                                 eff = cfg.effective(Some(&names[profile_idx]))?;
-                                let key = eff.validate_api_key().ok().flatten();
-                                poll_rx = spawn_poller(eff.host.clone(), eff.port, key);
+                                poll_rx = spawn_poller(eff.clone());
                                 status = format!("profile {}", eff.profile_name);
                             }
                         }
