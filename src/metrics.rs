@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 /// Counters and direct rate gauges scraped from llama-server /metrics
@@ -146,6 +146,139 @@ pub fn parse_slots(text: &str) -> Vec<SlotInfo> {
         .collect()
 }
 
+
+/// One finished reply: the final generation rate for a single task.
+/// The chart draws exactly one bar per reply, however many
+/// `print_timing` lines llama-server emitted while it ran.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplyBar {
+    pub task: i64,
+    pub n_gen: i64,
+    pub tg: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    task: i64,
+    n_gen: i64,
+    tg: f64,
+}
+
+/// Parse a llama-server timing line, e.g.
+/// `... I slot print_timing: id  2 | task 1131329 | n_gen = 709, tg = 28.76 t/s, tg_3s = 28.65 t/s`
+fn parse_print_timing(line: &str) -> Option<Timing> {
+    if !line.contains("print_timing") {
+        return None;
+    }
+    let after = |key: &str| -> Option<&str> {
+        let start = line.find(key)? + key.len();
+        Some(line[start..].trim_start_matches([' ', '=']))
+    };
+    let num = |key: &str| -> Option<f64> {
+        let rest = after(key)?;
+        let end = rest
+            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    };
+    Some(Timing {
+        task: num("task")? as i64,
+        n_gen: num("n_gen")? as i64,
+        // "tg =" — the space keeps this from matching tg_3s.
+        tg: num("tg =")?,
+    })
+}
+
+/// Task id from a `slot release:` line, when a reply finishes.
+fn parse_release_task(line: &str) -> Option<i64> {
+    if !line.contains("slot release") {
+        return None;
+    }
+    let rest = &line[line.find("task")? + 4..];
+    let rest = rest.trim_start_matches([' ', '=']);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '-'))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// Aggregates `print_timing` lines by task id into one bar per reply.
+/// A reply is finalized by its `slot release` line, by a newer task
+/// starting, or by `finish_all` when the server goes idle — whichever
+/// comes first. Timing lines for an already-finalized task are ignored,
+/// so a reply can never produce a second bar. Bars stay put (newest
+/// last, capped) instead of scrolling away like the old line chart.
+#[derive(Debug, Default)]
+pub struct ReplyBars {
+    pending: Vec<Timing>,
+    done: VecDeque<ReplyBar>,
+    finalized: HashSet<i64>,
+}
+
+pub const MAX_REPLY_BARS: usize = 60;
+
+impl ReplyBars {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn bars(&self) -> &VecDeque<ReplyBar> {
+        &self.done
+    }
+
+    pub fn observe_line(&mut self, line: &str) {
+        if let Some(task) = parse_release_task(line) {
+            self.finish(task);
+            return;
+        }
+        let Some(t) = parse_print_timing(line) else { return };
+        if self.finalized.contains(&t.task) {
+            return;
+        }
+        // A newer task means any older pending reply is over.
+        let older: Vec<i64> = self
+            .pending
+            .iter()
+            .map(|p| p.task)
+            .filter(|&task| task < t.task)
+            .collect();
+        for task in older {
+            self.finish(task);
+        }
+        match self.pending.iter_mut().find(|p| p.task == t.task) {
+            Some(p) => *p = t,
+            None => self.pending.push(t),
+        }
+    }
+
+    /// Finalize every pending reply (server idle / all slots free).
+    pub fn finish_all(&mut self) {
+        let tasks: Vec<i64> = self.pending.iter().map(|p| p.task).collect();
+        for task in tasks {
+            self.finish(task);
+        }
+    }
+
+    fn finish(&mut self, task: i64) {
+        let Some(pos) = self.pending.iter().position(|p| p.task == task) else {
+            return;
+        };
+        let t = self.pending.remove(pos);
+        self.finalized.insert(task);
+        if t.tg > 0.0 {
+            self.done.push_back(ReplyBar { task: t.task, n_gen: t.n_gen, tg: t.tg });
+            while self.done.len() > MAX_REPLY_BARS {
+                self.done.pop_front();
+            }
+        }
+        // Keep the finalized set bounded; task ids only grow.
+        if self.finalized.len() > 4096 {
+            let keep_from = task - 1024;
+            self.finalized.retain(|&id| id >= keep_from);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +373,50 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert!(slots[0].processing);
         assert!(parse_slots("not json").is_empty());
+    }
+
+    #[test]
+    fn many_timing_lines_make_one_bar_per_reply() {
+        // John's lines: 7 print_timing updates for one reply.
+        let lines = [
+            "4680.31.815.066 I slot print_timing: id  2 | task 1131329 | n_gen =    186, tg =  28.55 t/s, tg_3s =  28.63 t/s",
+            "4680.34.842.665 I slot print_timing: id  2 | task 1131329 | n_gen =    273, tg =  28.61 t/s, tg_3s =  28.74 t/s",
+            "4680.37.870.585 I slot print_timing: id  2 | task 1131329 | n_gen =    361, tg =  28.72 t/s, tg_3s =  29.06 t/s",
+            "4680.40.897.855 I slot print_timing: id  2 | task 1131329 | n_gen =    448, tg =  28.72 t/s, tg_3s =  28.74 t/s",
+            "4680.43.917.494 I slot print_timing: id  2 | task 1131329 | n_gen =    535, tg =  28.74 t/s, tg_3s =  28.81 t/s",
+            "4680.46.947.436 I slot print_timing: id  2 | task 1131329 | n_gen =    623, tg =  28.78 t/s, tg_3s =  29.04 t/s",
+            "4680.49.948.830 I slot print_timing: id  2 | task 1131329 | n_gen =    709, tg =  28.76 t/s, tg_3s =  28.65 t/s",
+        ];
+        let mut bars = ReplyBars::new();
+        for line in lines {
+            bars.observe_line(line);
+        }
+        assert!(bars.bars().is_empty(), "no bar until the reply finishes");
+        bars.observe_line("4680.50.100 I slot release: id  2 | task 1131329 | stop processing: n_tokens = 900, truncated = 0");
+        assert_eq!(bars.bars().len(), 1);
+        let bar = bars.bars()[0];
+        assert_eq!(bar.task, 1131329);
+        assert_eq!(bar.n_gen, 709);
+        assert!((bar.tg - 28.76).abs() < 0.001, "final tg, not tg_3s");
+        // A late timing line for the same task must not add a second bar.
+        bars.observe_line(lines[6]);
+        bars.finish_all();
+        assert_eq!(bars.bars().len(), 1);
+    }
+
+    #[test]
+    fn next_reply_and_idle_finalize_previous() {
+        let mut bars = ReplyBars::new();
+        bars.observe_line("I slot print_timing: id 0 | task 10 | n_gen = 100, tg = 30.0 t/s, tg_3s = 31.0 t/s");
+        bars.observe_line("I slot print_timing: id 1 | task 11 | n_gen = 50, tg = 20.0 t/s, tg_3s = 21.0 t/s");
+        // Task 11 starting finalized task 10; task 11 still pending.
+        assert_eq!(bars.bars().len(), 1);
+        assert_eq!(bars.bars()[0].tg, 30.0);
+        bars.finish_all();
+        assert_eq!(bars.bars().len(), 2);
+        assert_eq!(bars.bars()[1].tg, 20.0);
+        bars.observe_line("unrelated log line");
+        bars.finish_all();
+        assert_eq!(bars.bars().len(), 2);
     }
 }
