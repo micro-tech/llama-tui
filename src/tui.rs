@@ -6,14 +6,12 @@ use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScree
 use crossterm::ExecutableCommand;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Style};
-use ratatui::symbols;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph, Wrap};
+use ratatui::widgets::{BarChart, Block, Borders, Paragraph, Wrap};
 use ratatui::Terminal;
-use std::collections::VecDeque;
 use std::io::stdout;
 use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 struct Poll {
     healthy: bool,
@@ -80,9 +78,6 @@ pub fn run(cfg: Config) -> Result<(), String> {
         requests_processing: 0.0,
         kv_cache_usage: 0.0,
     };
-    let mut gen_hist: VecDeque<(f64, f64)> = VecDeque::new();
-    let mut prompt_hist: VecDeque<(f64, f64)> = VecDeque::new();
-    let t0 = Instant::now();
 
     enable_raw_mode().map_err(|e| e.to_string())?;
     stdout().execute(EnterAlternateScreen).map_err(|e| e.to_string())?;
@@ -92,11 +87,16 @@ pub fn run(cfg: Config) -> Result<(), String> {
     let result = (|| -> Result<(), String> {
         loop {
             while let Ok(poll) = poll_rx.try_recv() {
-                let t = t0.elapsed().as_secs_f64();
-                gen_hist.push_back((t, poll.rates.gen_tok_s));
-                prompt_hist.push_back((t, poll.rates.prompt_tok_s));
-                while gen_hist.len() > 240 { gen_hist.pop_front(); }
-                while prompt_hist.len() > 240 { prompt_hist.pop_front(); }
+                // Server idle => any reply still pending is finished:
+                // finalize it into its one bar.
+                let idle = poll.healthy
+                    && poll.requests_processing == 0.0
+                    && poll.slots.iter().all(|s| !s.processing);
+                if idle {
+                    if let Ok(mut state) = log.lock() {
+                        state.bars.finish_all();
+                    }
+                }
                 latest = poll;
             }
             let running = server.as_mut().map(|s| s.is_running()).unwrap_or(false);
@@ -150,31 +150,45 @@ pub fn run(cfg: Config) -> Result<(), String> {
                         rows[0],
                     );
 
-                    let gen_data: Vec<(f64, f64)> = gen_hist.iter().copied().collect();
-                    let prompt_data: Vec<(f64, f64)> = prompt_hist.iter().copied().collect();
-                    let max_y = gen_data.iter().chain(prompt_data.iter())
-                        .map(|p| p.1).fold(10.0f64, f64::max) * 1.2;
-                    let max_x = gen_data.last().map(|p| p.0).unwrap_or(60.0).max(60.0);
-                    let min_x = (max_x - 120.0).max(0.0);
-                    let chart = Chart::new(vec![
-                        Dataset::default()
-                            .name("gen tok/s")
-                            .marker(symbols::Marker::Braille)
-                            .graph_type(GraphType::Line)
-                            .style(Style::default().fg(Color::Green))
-                            .data(&gen_data),
-                        Dataset::default()
-                            .name("prompt tok/s")
-                            .marker(symbols::Marker::Braille)
-                            .graph_type(GraphType::Line)
-                            .style(Style::default().fg(Color::Yellow))
-                            .data(&prompt_data),
-                    ])
-                    .block(Block::default().borders(Borders::ALL).title(" tok/s "))
-                    .x_axis(Axis::default().bounds([min_x, max_x]))
-                    .y_axis(Axis::default().bounds([0.0, max_y])
-                        .labels([Span::raw("0"), Span::raw(format!("{max_y:.0}"))]));
-                    frame.render_widget(chart, rows[1]);
+                    // One bar per finished reply (final tg tok/s),
+                    // aggregated from print_timing lines by task id.
+                    // Bars stay put instead of scrolling off screen;
+                    // only as many as fit are shown, newest last.
+                    let reply_bars: Vec<(String, u64)> = log.lock()
+                        .map(|state| {
+                            let fit = ((rows[1].width.saturating_sub(2)) / 5).max(1) as usize;
+                            let bars = state.bars.bars();
+                            bars.iter()
+                                .skip(bars.len().saturating_sub(fit))
+                                .map(|b| (format!("{:.1}", b.tg), (b.tg * 10.0).round() as u64))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let block = Block::default().borders(Borders::ALL)
+                        .title(" gen tok/s per reply ");
+                    if reply_bars.is_empty() {
+                        frame.render_widget(
+                            Paragraph::new("waiting for first reply to finish...")
+                                .block(block),
+                            rows[1],
+                        );
+                    } else {
+                        let data: Vec<(&str, u64)> = reply_bars
+                            .iter()
+                            .map(|(label, value)| (label.as_str(), *value))
+                            .collect();
+                        let max = data.iter().map(|d| d.1).max().unwrap_or(100) * 6 / 5;
+                        let chart = BarChart::default()
+                            .block(block)
+                            .bar_width(4)
+                            .bar_gap(1)
+                            .bar_style(Style::default().fg(Color::Green))
+                            .value_style(Style::default().fg(Color::Green))
+                            .label_style(Style::default().fg(Color::Gray))
+                            .max(max.max(10))
+                            .data(&data[..]);
+                        frame.render_widget(chart, rows[1]);
+                    }
 
                     let slots_text = if latest.slots.is_empty() {
                         "no slot data (server down or /slots off)".to_string()
@@ -190,7 +204,8 @@ pub fn run(cfg: Config) -> Result<(), String> {
                     );
 
                     let log_text = log.lock()
-                        .map(|lines| {
+                        .map(|state| {
+                            let lines = &state.lines;
                             let skip = lines.len().saturating_sub(20);
                             lines.iter().skip(skip).cloned().collect::<Vec<_>>().join("\n")
                         })

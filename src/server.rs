@@ -1,4 +1,5 @@
 use crate::config::Effective;
+use crate::metrics::ReplyBars;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -6,18 +7,32 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub type LogLines = Arc<Mutex<VecDeque<String>>>;
+/// Server log lines plus the per-reply bars aggregated from them.
+/// Every line is fed to the aggregator on arrival, so print_timing
+/// lines become one bar per reply even after they scroll out of the
+/// 500-line log buffer.
+#[derive(Default)]
+pub struct LogState {
+    pub lines: VecDeque<String>,
+    pub bars: ReplyBars,
+}
+
+pub type LogLines = Arc<Mutex<LogState>>;
 
 pub fn new_log() -> LogLines {
-    Arc::new(Mutex::new(VecDeque::with_capacity(500)))
+    Arc::new(Mutex::new(LogState {
+        lines: VecDeque::with_capacity(500),
+        bars: ReplyBars::new(),
+    }))
 }
 
 pub fn push_log(log: &LogLines, line: String) {
-    if let Ok(mut lines) = log.lock() {
-        if lines.len() >= 500 {
-            lines.pop_front();
+    if let Ok(mut state) = log.lock() {
+        state.bars.observe_line(&line);
+        if state.lines.len() >= 500 {
+            state.lines.pop_front();
         }
-        lines.push_back(line);
+        state.lines.push_back(line);
     }
 }
 

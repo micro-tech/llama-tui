@@ -23,9 +23,11 @@ llama-tui uninstall-task
 
 ## TUI
 
-Panels: status (model/profile/port/health/uptime), live tok/s line graph
-(generation + prompt, from `/metrics` direct rate gauges when present,
-otherwise counter deltas), slots (from `/slots`), and the llama-server
+Panels: status (model/profile/port/health/uptime, live gen/prompt tok/s
+from `/metrics`), a bar chart with one bar per finished reply (final
+generation tok/s, aggregated from the server log print_timing lines by
+task id, so the many timing updates during one reply make a single bar
+that stays on screen), slots (from `/slots`), and the llama-server
 log tail (also appended to `log_file`).
 
 Keys: `s` start, `x` stop, `r` restart, `p` switch profile (server
