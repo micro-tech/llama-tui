@@ -99,3 +99,63 @@ Desktop shortcut: right-click `D:\llama\llama-tui.exe` → Send to →
 Desktop (create shortcut). It opens the TUI; press `s` to start the
 server, or rely on the autostart task above. If an old shortcut shows a
 blank icon, delete and recreate it after rebuilding.
+
+## llama-server flags (Gemma 4 26B-A4B MoE on RTX 3060 12 GB + 64 GB RAM)
+
+Two flags have dedicated config keys; everything else goes in
+`extra_args` (top-level or per-profile — a profile's `extra_args`
+replaces the base list, it does not append):
+
+- `gpu_layers = 99` → `-ngl 99`
+- `ctx_size = 32768` → `-c 32768`
+
+Example profile:
+
+```toml
+[profiles.abliterated]
+model = 'D:\llama\models\Huihui-gemma-4-26B-A4B-it-abliterated-UD-Q4_K_M.gguf'
+alias = 'gemma-4-26B-A4B-it-UD-Q4_K_M'
+gpu_layers = 99
+ctx_size = 32768
+extra_args = ['-ncmoe', '20', '-fa', 'on', '-ctk', 'q8_0', '-ctv', 'q8_0',
+              '--jinja', '--temp', '1.0', '--top-k', '64', '--top-p', '0.95',
+              '--min-p', '0.0', '--repeat-penalty', '1.0']
+```
+
+### What each flag does on this rig
+
+- `-ngl 99 -cmoe`: loads all attention layers, embeddings, and the KV
+  cache into RTX 3060 VRAM while keeping the routed MoE expert weights
+  in system RAM. (If your llama.cpp build prefers the long flag or
+  regex, `--cpu-moe` or `-ot ".ffn_.*_exps.=CPU"` does the same job.)
+- `-fa on -ctk q8_0 -ctv q8_0`: turns on Flash Attention and quantizes
+  the KV cache to 8-bit, keeping context memory small and fast without
+  noticeable quality loss.
+- `-c 32768`: 32K context window with plenty of VRAM headroom on 12 GB
+  (bump `ctx_size` to 65536 once you confirm free VRAM in Task Manager
+  or `nvidia-smi`).
+- `--jinja`: enables Gemma 4's native chat template and tool-calling
+  format.
+- `--temp 1.0 --top-k 64 --top-p 0.95 --min-p 0.0 --repeat-penalty 1.0`:
+  Gemma 4's baseline sampling settings from the model card (via
+  r/LocalLLaMA).
+
+### Optional speed & quality tweaks
+
+- **Pull more experts onto VRAM:** with 12 GB VRAM and `-cmoe` using
+  only a few GB for attention and KV cache, swap `-cmoe` for
+  `--n-cpu-moe N` (short `-ncmoe N`; start around 20 and lower N until
+  VRAM sits near ~10.5–11 GB) so the remaining layers' experts run
+  directly on the RTX 3060. This is the current setup: `-ncmoe 20`.
+- **Step up to Q5_K_M or Q6_K:** because 64 GB RAM holds the routed
+  experts easily, there is room to jump to Q5_K_M (~19.1 GB) or Q6_K
+  (~22.6 GB) from
+  `SevenOfNine/Gemma-4-26B-A4B-It-Abliterated-GGUF` for higher
+  precision at a slight system-RAM bandwidth cost.
+- **Clean thinking output:** to separate reasoning tokens from the
+  final reply, add `--reasoning-format deepseek --reasoning on` to
+  `extra_args`.
+
+If you hit VRAM spikes or want to dial in token speed, compare the
+TUI's tok/s bars against VRAM usage from `nvidia-smi` and tune
+`--n-cpu-moe` and batch size (`-b` / `-ub`) from there.
